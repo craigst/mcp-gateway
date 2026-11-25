@@ -171,3 +171,80 @@ describe('WatcherService', () => {
     expect(() => parseWatcherSource('tiktok')).toThrow(/whatsapp, instagram, youtube or x/);
   });
 });
+
+describe('Watcher review policy', () => {
+  it('defaults Instagram to DMs and YouTube/X to scheduled delivery', () => {
+    const watcher = service();
+    const instagram = watcher.getSettings('instagram');
+    expect(instagram.review).toEqual({
+      enabled: true,
+      delivery: 'instant',
+      classes: ['dm'],
+      times: ['09:00', '18:00'],
+    });
+    expect(watcher.getSettings('youtube').review.delivery).toBe('scheduled');
+    expect(watcher.getSettings('x').review.classes).toEqual(['reply', 'quote', 'mention']);
+  });
+
+  it('keeps review independent of automation and auto-like', () => {
+    const watcher = service();
+    const saved = watcher.update(
+      'youtube',
+      {
+        enabled: true,
+        mode: 'all',
+        selected: [],
+        review: { enabled: false, delivery: 'scheduled', classes: ['comment'], times: ['08:30'] },
+        autoLike: { videos: true, shorts: true, cleoAccounts: ['livecleo'] },
+      },
+      'craig',
+    );
+    expect(saved.settings.enabled).toBe(true);
+    expect(saved.settings.review.enabled).toBe(false);
+    expect(saved.settings.autoLike.videos).toBe(true);
+  });
+
+  it('rejects an unknown class and a malformed time', () => {
+    const watcher = service();
+    expect(() =>
+      watcher.update(
+        'instagram',
+        {
+          enabled: true,
+          mode: 'all',
+          selected: [],
+          review: { enabled: true, delivery: 'instant', classes: ['story'], times: ['09:00'] },
+        },
+        'craig',
+      ),
+    ).toThrow(/cannot produce/);
+    expect(() =>
+      watcher.update(
+        'youtube',
+        {
+          enabled: true,
+          mode: 'all',
+          selected: [],
+          review: { enabled: true, delivery: 'scheduled', classes: ['comment'], times: ['9am'] },
+        },
+        'craig',
+      ),
+    ).toThrow(/HH:MM/);
+  });
+
+  it('migrates an old row without review to the historical all/instant behaviour', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    db.prepare('INSERT INTO settings(key, value) VALUES(?, ?)').run(
+      'watcher:instagram:settings',
+      JSON.stringify({ enabled: true, mode: 'all', selected: [], autoReply: false, draftOnly: true }),
+    );
+    const watcher = new WatcherService(db);
+    expect(watcher.getSettings('instagram').review).toEqual({
+      enabled: true,
+      delivery: 'instant',
+      classes: ['dm', 'mention', 'comment', 'tag'],
+      times: ['09:00', '18:00'],
+    });
+  });
+});

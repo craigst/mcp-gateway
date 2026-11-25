@@ -1483,11 +1483,33 @@ export interface WatcherAutoLike {
   cleoAccounts: string[];
 }
 
+export type WatcherReviewDelivery = 'instant' | 'scheduled';
+
+/**
+ * What Remy is allowed to see for one source.
+ *
+ * `enabled` and `delivery` are independent of the automation (`enabled` on
+ * WatcherSettings): turning review off must never stop polling or auto-like.
+ * `classes` is a subset of the source's review classes; an empty list means
+ * "review nothing" rather than "review everything".
+ */
+export interface WatcherReview {
+  enabled: boolean;
+  delivery: WatcherReviewDelivery;
+  /** Enabled event classes for this source (dm/group, dm/mention/comment/tag, ...). */
+  classes: string[];
+  /** Local times (HH:MM, Europe/London) at which a scheduled queue is released. */
+  times: string[];
+}
+
 export interface WatcherSettings {
+  /** Poll the source and perform enabled auto-like. */
   enabled: boolean;
   mode: WatcherMode;
   /** Contact keys to push when mode is `selected`. */
   selected: string[];
+  /** Whether, and how, events are sent to Remy. */
+  review: WatcherReview;
   /** Always false: watchers push drafts only. */
   autoReply: boolean;
   /** Always true: replies require explicit operator confirmation. */
@@ -1502,6 +1524,8 @@ export interface WatcherSettingsInput {
   enabled: boolean;
   mode: WatcherMode;
   selected: string[];
+  /** Omit to keep current review settings (or legacy enabled semantics). */
+  review?: WatcherReview;
   /** Must be false; true is refused while draft mode is on. */
   autoReply?: boolean;
   autoLike?: WatcherAutoLike;

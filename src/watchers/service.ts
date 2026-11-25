@@ -18,6 +18,7 @@ import type {
   WatcherContact,
   WatcherMode,
   WatcherOverview,
+  WatcherReview,
   WatcherSettings,
   WatcherSettingsInput,
   WatcherSource,
@@ -73,10 +74,47 @@ function autoLikeDefaults(source: WatcherSource): WatcherAutoLike {
   return DEFAULT_AUTO_LIKE;
 }
 
+/**
+ * The event classes each source can send to Remy. A class a source cannot
+ * produce is not offered in the UI, and an unknown class is rejected.
+ */
+const REVIEW_CLASSES: Record<WatcherSource, readonly string[]> = {
+  whatsapp: ['dm', 'group'],
+  instagram: ['dm', 'mention', 'comment', 'tag'],
+  youtube: ['video', 'comment', 'reply', 'mention'],
+  x: ['post', 'reply', 'quote', 'mention'],
+};
+
+/**
+ * Defaults are deliberately conservative: Instagram sends only DMs, YouTube
+ * and X hold their activity for scheduled release, and WhatsApp sends the
+ * selected contacts immediately. Auto-like is unaffected by these.
+ */
+const DEFAULT_REVIEW: Record<WatcherSource, WatcherReview> = {
+  whatsapp: { enabled: true, delivery: 'instant', classes: ['dm', 'group'], times: ['09:00', '18:00'] },
+  instagram: { enabled: true, delivery: 'instant', classes: ['dm'], times: ['09:00', '18:00'] },
+  youtube: { enabled: true, delivery: 'scheduled', classes: ['comment', 'reply', 'mention'], times: ['09:00', '18:00'] },
+  x: { enabled: true, delivery: 'scheduled', classes: ['reply', 'quote', 'mention'], times: ['09:00', '18:00'] },
+};
+
+function defaultReview(source: WatcherSource): WatcherReview {
+  const value = DEFAULT_REVIEW[source];
+  return { ...value, classes: [...value.classes], times: [...value.times] };
+}
+
+/**
+ * An old row had no `review` block. Preserve its behaviour exactly: review was
+ * on whenever the watcher was enabled, every class was pushed, immediately.
+ */
+function legacyReview(source: WatcherSource, enabled: boolean): WatcherReview {
+  return { enabled, delivery: 'instant', classes: [...REVIEW_CLASSES[source]], times: ['09:00', '18:00'] };
+}
+
 const DEFAULT_SETTINGS: WatcherSettings = {
   enabled: true,
   mode: 'all',
   selected: [],
+  review: defaultReview('whatsapp'),
   autoReply: false,
   draftOnly: true,
   autoLike: DEFAULT_AUTO_LIKE,
@@ -178,6 +216,44 @@ function normalizeAutoLike(
   };
 }
 
+function normalizeReview(raw: unknown, fallback: WatcherReview, source: WatcherSource): WatcherReview {
+  if (raw === undefined || raw === null) {
+    return { ...fallback, classes: [...fallback.classes], times: [...fallback.times] };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw invalidParams('review must be an object.');
+  const value = raw as Record<string, unknown>;
+  const enabled = value.enabled === undefined ? fallback.enabled : value.enabled;
+  if (typeof enabled !== 'boolean') throw invalidParams('review.enabled must be true or false.');
+  const delivery = value.delivery === undefined ? fallback.delivery : value.delivery;
+  if (delivery !== 'instant' && delivery !== 'scheduled') {
+    throw invalidParams('review.delivery must be “instant” or “scheduled”.');
+  }
+  const allowed = new Set(REVIEW_CLASSES[source]);
+  const classesRaw = value.classes === undefined ? fallback.classes : value.classes;
+  if (!Array.isArray(classesRaw)) throw invalidParams('review.classes must be an array.');
+  const classes: string[] = [];
+  for (const entry of classesRaw) {
+    if (typeof entry !== 'string' || !allowed.has(entry)) {
+      throw invalidParams(`review.classes contains “${String(entry)}”, which ${source} cannot produce.`);
+    }
+    if (!classes.includes(entry)) classes.push(entry);
+  }
+  const timesRaw = value.times === undefined ? fallback.times : value.times;
+  if (!Array.isArray(timesRaw)) throw invalidParams('review.times must be an array.');
+  if (timesRaw.length > 6) throw invalidParams('review.times holds at most 6 times.');
+  const times: string[] = [];
+  for (const entry of timesRaw) {
+    if (typeof entry !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/u.test(entry)) {
+      throw invalidParams('Each review time must be HH:MM (00:00–23:59).');
+    }
+    if (!times.includes(entry)) times.push(entry);
+  }
+  if (delivery === 'scheduled' && times.length === 0) {
+    throw invalidParams('Scheduled review needs at least one time.');
+  }
+  return { enabled, delivery, classes, times };
+}
+
 function cleanName(raw: unknown): string {
   if (typeof raw !== 'string') throw invalidParams('Each contact needs a name.');
   const name = raw.trim().replace(/\s+/gu, ' ');
@@ -219,9 +295,19 @@ export class WatcherService {
 
   getSettings(source: WatcherSource): WatcherSettings {
     const saved = this.read<Partial<WatcherSettings>>(settingsKey(source), {});
+    const hasSavedRow = Object.keys(saved).length > 0;
+    const enabled = typeof saved.enabled === 'boolean' ? saved.enabled : true;
+    const fallbackReview =
+      saved.review === undefined
+        ? hasSavedRow
+          ? legacyReview(source, enabled)
+          : defaultReview(source)
+        : defaultReview(source);
     return {
       ...DEFAULT_SETTINGS,
       ...saved,
+      enabled,
+      review: normalizeReview(saved.review, fallbackReview, source),
       // These invariants hold even if an older row said otherwise.
       autoReply: false,
       draftOnly: true,
@@ -274,10 +360,15 @@ export class WatcherService {
     const selected = [...new Set(input.selected.map(cleanKey))];
     const existing = this.getSettings(source);
     const autoLike = normalizeAutoLike(input.autoLike, existing.autoLike, source);
+    const review =
+      input.review === undefined
+        ? legacyReview(source, input.enabled)
+        : normalizeReview(input.review, existing.review, source);
     const settings: WatcherSettings = {
       enabled: input.enabled,
       mode,
       selected,
+      review,
       autoReply: false,
       draftOnly: true,
       autoLike,
@@ -290,6 +381,9 @@ export class WatcherService {
       enabled: settings.enabled,
       mode: settings.mode,
       selected: settings.selected.length,
+      reviewEnabled: settings.review.enabled,
+      reviewDelivery: settings.review.delivery,
+      reviewClasses: settings.review.classes,
       actor,
     });
     return this.getOverview(source);

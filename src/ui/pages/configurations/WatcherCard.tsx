@@ -15,6 +15,7 @@ import type {
   WatcherContact,
   WatcherMode,
   WatcherOverview,
+  WatcherReview,
   WatcherSource,
 } from '../../../core/types.js';
 
@@ -22,8 +23,59 @@ interface FormState {
   enabled: boolean;
   mode: WatcherMode;
   selected: string[];
+  review: WatcherReview;
   autoLike: WatcherAutoLike;
 }
+
+interface ReviewClassOption {
+  key: string;
+  label: string;
+  hint: string;
+}
+
+const REVIEW_OPTIONS: Record<
+  WatcherSource,
+  { title: string; description: string; classes: readonly ReviewClassOption[] }
+> = {
+  whatsapp: {
+    title: 'What WhatsApp sends to Remy',
+    description: 'Only the checked message types are sent. Auto-like and polling are unaffected by this list.',
+    classes: [
+      { key: 'dm', label: 'Direct messages', hint: 'A one-to-one chat with a selected person.' },
+      { key: 'group', label: 'Group messages', hint: 'Messages in a group you have selected below.' },
+    ],
+  },
+  instagram: {
+    title: 'What Instagram sends to Remy',
+    description: 'DMs are the safe default. Mentions, comments and tags stay on the like-only path unless you check them.',
+    classes: [
+      { key: 'dm', label: 'Direct messages', hint: 'A DM or a post/reel shared in a DM.' },
+      { key: 'mention', label: 'Mentions', hint: 'A comment or reply that @-mentions you.' },
+      { key: 'comment', label: 'Comments and replies', hint: 'Comments on the watched posts.' },
+      { key: 'tag', label: 'Tags', hint: 'A post or story that tags your account.' },
+    ],
+  },
+  youtube: {
+    title: 'What YouTube sends to Remy',
+    description: 'YouTube is scheduled by default so a burst of comments does not become a burst of cards. Auto-like is unaffected.',
+    classes: [
+      { key: 'video', label: 'New videos and Shorts', hint: 'A new upload from a watched channel.' },
+      { key: 'comment', label: 'New comments', hint: 'A top-level comment on a watched video.' },
+      { key: 'reply', label: 'Replies', hint: 'A reply inside a watched comment thread.' },
+      { key: 'mention', label: 'Comments that mention me', hint: 'A comment containing your @handle.' },
+    ],
+  },
+  x: {
+    title: 'What X sends to Remy',
+    description: 'X is scheduled by default. Mentions and replies matter most; every class can be unchecked.',
+    classes: [
+      { key: 'post', label: 'New posts', hint: 'A new post from a watched account.' },
+      { key: 'reply', label: 'Replies', hint: 'A reply to a watched post.' },
+      { key: 'quote', label: 'Quote posts', hint: 'A quote-post of a watched post.' },
+      { key: 'mention', label: 'Posts that mention me', hint: 'A post that tags your account.' },
+    ],
+  },
+};
 
 interface Copy {
   title: string;
@@ -123,11 +175,28 @@ const AUTO_LIKE_EXTRA: Partial<
   },
 };
 
+function reviewOf(settings: WatcherOverview['settings']): WatcherReview {
+  return (
+    settings.review ?? {
+      enabled: settings.enabled,
+      delivery: 'instant',
+      classes: [],
+      times: ['09:00', '18:00'],
+    }
+  );
+}
+
 function formFromOverview(overview: WatcherOverview): FormState {
+  const review = reviewOf(overview.settings);
   return {
     enabled: overview.settings.enabled,
     mode: overview.settings.mode,
     selected: [...overview.settings.selected],
+    review: {
+      ...review,
+      classes: [...review.classes],
+      times: [...review.times],
+    },
     autoLike: {
       ...overview.settings.autoLike,
       cleoAccounts: [...overview.settings.autoLike.cleoAccounts],
@@ -154,6 +223,7 @@ export function WatcherCard({ source }: { source: WatcherSource }) {
     enabled: true,
     mode: 'all',
     selected: [],
+    review: { enabled: true, delivery: 'instant', classes: [], times: ['09:00', '18:00'] },
     autoLike: {
       cleoPosts: true,
       cleoStories: true,
@@ -196,6 +266,7 @@ export function WatcherCard({ source }: { source: WatcherSource }) {
     (form.enabled !== watcher.data.settings.enabled ||
       form.mode !== watcher.data.settings.mode ||
       JSON.stringify(form.selected) !== JSON.stringify(watcher.data.settings.selected) ||
+      JSON.stringify(form.review) !== JSON.stringify(reviewOf(watcher.data.settings)) ||
       JSON.stringify(form.autoLike) !== JSON.stringify(watcher.data.settings.autoLike));
 
   const setSelected = (next: string[]): void => {
@@ -228,6 +299,7 @@ export function WatcherCard({ source }: { source: WatcherSource }) {
         enabled: form.enabled,
         mode: form.mode,
         selected: form.selected,
+        review: form.review,
         autoReply: false,
         autoLike: form.autoLike,
       });
@@ -253,8 +325,11 @@ export function WatcherCard({ source }: { source: WatcherSource }) {
         <div className="flex items-center gap-2">
           {watcher.status === 'ready' && (
             <>
+              <Badge tone={reviewOf(watcher.data.settings).enabled ? 'success' : 'warning'}>
+                Review {reviewOf(watcher.data.settings).enabled ? 'on' : 'off'}
+              </Badge>
               <Badge tone={watcher.data.settings.enabled ? 'success' : 'warning'}>
-                {watcher.data.settings.enabled ? 'Push configured on' : 'Push configured off'}
+                Automation {watcher.data.settings.enabled ? 'on' : 'off'}
               </Badge>
               <Badge tone="info">Draft only</Badge>
             </>
@@ -281,8 +356,11 @@ export function WatcherCard({ source }: { source: WatcherSource }) {
                 <CheckboxField
                   label={
                     <span>
-                      <span className="font-medium text-slate-200">Push incoming messages to Remy</span>
-                      <span className="mt-0.5 block text-[11px] text-slate-500">A compatible running watcher must apply this setting.</span>
+                      <span className="font-medium text-slate-200">Poll and auto-like</span>
+                      <span className="mt-0.5 block text-[11px] text-slate-500">
+                        The worker polls this source and performs the likes checked below. It does not send anything
+                        to Remy unless review is also on.
+                      </span>
                     </span>
                   }
                   checked={form.enabled}
@@ -291,7 +369,113 @@ export function WatcherCard({ source }: { source: WatcherSource }) {
               </div>
 
               <div className="rounded-xl border border-slate-800 bg-slate-950/30 p-3.5">
-                <p className="text-xs font-medium text-slate-200">Which messages?</p>
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-medium text-slate-200">Send events to Remy</p>
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                      When off, Remy does not see this source at all. Auto-like above still runs.
+                    </p>
+                  </div>
+                  <Badge tone={form.review.enabled ? 'success' : 'warning'}>{form.review.enabled ? 'ON' : 'OFF'}</Badge>
+                </div>
+                <div className="mt-3">
+                  <CheckboxField
+                    label={<span className="font-medium text-slate-200">Review this source in Remy</span>}
+                    checked={form.review.enabled}
+                    onChange={(enabled) => setForm((current) => ({ ...current, review: { ...current.review, enabled } }))}
+                  />
+                </div>
+                {form.review.enabled && (
+                  <>
+                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                      {([
+                        { key: 'instant', title: 'As it arrives', hint: 'One card per event, like today.' },
+                        { key: 'scheduled', title: 'On a schedule', hint: 'Hold events and release them at the times below.' },
+                      ] as const).map((item) => (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() => setForm((current) => ({ ...current, review: { ...current.review, delivery: item.key } }))}
+                          className={cx(
+                            'rounded-lg border px-3 py-2 text-left transition',
+                            form.review.delivery === item.key
+                              ? 'border-sky-600 bg-sky-950/40'
+                              : 'border-slate-800 bg-slate-900/40 hover:border-slate-700',
+                          )}
+                        >
+                          <span className="block text-xs font-semibold text-slate-100">{item.title}</span>
+                          <span className="mt-0.5 block text-[10px] leading-relaxed text-slate-500">{item.hint}</span>
+                        </button>
+                      ))}
+                    </div>
+                    {form.review.delivery === 'scheduled' && (
+                      <div className="mt-3">
+                        <p className="mb-1 text-[11px] font-medium text-slate-300">Release times (Europe/London)</p>
+                        <TextInput
+                          value={form.review.times.join(', ')}
+                          onChange={(event) =>
+                            setForm((current) => ({
+                              ...current,
+                              review: {
+                                ...current.review,
+                                times: event.target.value.split(',').map((value) => value.trim()).filter((value) => value !== ''),
+                              },
+                            }))
+                          }
+                          placeholder="09:00, 18:00"
+                        />
+                        <p className="mt-1 text-[10px] text-slate-500">
+                          Comma-separated 24-hour times. Queued events are released at the next time; nothing is sent
+                          between them.
+                        </p>
+                      </div>
+                    )}
+                    <div className="mt-4">
+                      <p className="text-[11px] font-medium text-slate-300">What Remy may see</p>
+                      <p className="mt-0.5 text-[10px] text-slate-500">
+                        Unchecked classes are never sent. They still auto-like where a like applies.
+                      </p>
+                      <div className="mt-2 grid gap-1.5">
+                        {REVIEW_OPTIONS[source].classes.map((item) => {
+                          const checked = form.review.classes.includes(item.key);
+                          return (
+                            <label key={item.key} className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/30 px-3 py-2 transition hover:border-slate-700">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setForm((current) => ({
+                                    ...current,
+                                    review: {
+                                      ...current.review,
+                                      classes: checked
+                                        ? current.review.classes.filter((value) => value !== item.key)
+                                        : [...current.review.classes, item.key],
+                                    },
+                                  }))
+                                }
+                                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 accent-sky-500"
+                              />
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium text-slate-200">{item.label}</span>
+                                <span className="mt-0.5 block text-[10px] leading-relaxed text-slate-500">{item.hint}</span>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                      {form.review.classes.length === 0 && (
+                        <p className="mt-2 rounded-lg border border-amber-900/60 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">
+                          No classes selected: this source will send nothing to Remy even though review is on.
+                        </p>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-slate-950/30 p-3.5">
+                <p className="text-xs font-medium text-slate-200">Which contacts can reach Remy?</p>
                 <div className="mt-2 grid gap-2">
                   <button
                     type="button"

@@ -29,6 +29,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Any, Callable, Iterable, Optional
 
 
@@ -278,6 +279,11 @@ class StateStore:
         )
         self.conn.commit()
 
+    def mark_dropped(self, event_id: str) -> None:
+        """Filtered out by class/scope: never send it, and do not keep it pending."""
+        self.conn.execute("UPDATE outbox SET status = 'dropped' WHERE event_id = ?", (event_id,))
+        self.conn.commit()
+
     def mark_retry(self, event_id: str, attempts: int) -> None:
         delay = min(3600, max(15, 2 ** min(attempts, 10)))
         self.conn.execute(
@@ -330,6 +336,62 @@ class WebhookDelivery:
         return ok
 
 
+REVIEW_CLASSES: dict[str, tuple[str, ...]] = {
+    "whatsapp": ("dm", "group"),
+    "instagram": ("dm", "mention", "comment", "tag"),
+    "youtube": ("video", "comment", "reply", "mention"),
+    "x": ("post", "reply", "quote", "mention"),
+}
+
+DEFAULT_REVIEW: dict[str, dict[str, Any]] = {
+    "whatsapp": {"enabled": True, "delivery": "instant", "classes": ["dm", "group"], "times": ["09:00", "18:00"]},
+    "instagram": {"enabled": True, "delivery": "instant", "classes": ["dm"], "times": ["09:00", "18:00"]},
+    "youtube": {"enabled": True, "delivery": "scheduled", "classes": ["comment", "reply", "mention"], "times": ["09:00", "18:00"]},
+    "x": {"enabled": True, "delivery": "scheduled", "classes": ["reply", "quote", "mention"], "times": ["09:00", "18:00"]},
+}
+
+
+def default_review(source: str) -> dict[str, Any]:
+    value = DEFAULT_REVIEW[source]
+    return {"enabled": value["enabled"], "delivery": value["delivery"], "classes": list(value["classes"]), "times": list(value["times"])}
+
+
+def legacy_review(source: str, enabled: bool) -> dict[str, Any]:
+    """The meaning of a settings row written before `review` existed."""
+    return {"enabled": bool(enabled), "delivery": "instant", "classes": list(REVIEW_CLASSES[source]), "times": ["09:00", "18:00"]}
+
+
+def normalize_review(raw: Any, source: str, fallback_enabled: bool = True) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return legacy_review(source, fallback_enabled)
+    allowed = set(REVIEW_CLASSES[source])
+    enabled = raw.get("enabled")
+    if not isinstance(enabled, bool):
+        enabled = fallback_enabled
+    delivery = raw.get("delivery")
+    if delivery not in ("instant", "scheduled"):
+        delivery = "instant"
+    classes_raw = raw.get("classes")
+    if not isinstance(classes_raw, list):
+        classes = list(REVIEW_CLASSES[source])
+    else:
+        classes = []
+        for entry in classes_raw:
+            if isinstance(entry, str) and entry in allowed and entry not in classes:
+                classes.append(entry)
+    times_raw = raw.get("times")
+    if not isinstance(times_raw, list):
+        times = ["09:00", "18:00"]
+    else:
+        times = []
+        for entry in times_raw:
+            if isinstance(entry, str) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", entry) and entry not in times:
+                times.append(entry)
+        if not times:
+            times = ["09:00", "18:00"]
+    return {"enabled": enabled, "delivery": delivery, "classes": classes, "times": times[:6]}
+
+
 DEFAULT_AUTO_LIKE: dict[str, Any] = {
     "cleoPosts": True,
     "mentions": True,
@@ -377,10 +439,48 @@ WATCHER_KEY_FILE = os.environ.get(
 )
 
 
+def event_review_class(event) -> str:
+    """The one review class an event belongs to, or "" when unknown."""
+    if isinstance(event, WhatsAppEvent):
+        return "group" if str(event.chat_jid).endswith("@g.us") else "dm"
+    if not isinstance(event, dict):
+        return ""
+    source = str(event.get("source") or "")
+    if source == "whatsapp":
+        chat_id = str((event.get("conversation") or {}).get("id") or "")
+        return "group" if chat_id.endswith("@g.us") else "dm"
+    if source == "instagram":
+        kind = str(event.get("activity_kind") or "")
+        if kind == "mention":
+            return "mention"
+        if kind in ("reply_to_comment", "comment"):
+            return "comment"
+        if kind == "usertag":
+            return "tag"
+        if event.get("comment_id"):
+            return "comment"
+        return "dm"
+    if source == "youtube":
+        if event.get("mentions_me"):
+            return "mention"
+        return str(event.get("kind") or "video")
+    if source == "x":
+        return str(event.get("kind") or "post")
+    return ""
+
+
 def event_allowed(event, settings: Optional[dict[str, Any]]) -> bool:
     """Whether this WhatsAppEvent or Instagram event dict should be pushed."""
     if not settings or settings.get("enabled") is not True:
         return False
+    review = settings.get("review")
+    if isinstance(review, dict):
+        if review.get("enabled") is not True:
+            return False
+        classes = review.get("classes")
+        if isinstance(classes, list) and event_review_class(event) not in classes:
+            return False
+    # No review block: an old caller, keep the historical "push everything" rule.
     if settings.get("mode") != "selected":
         return True
     selected = {str(key) for key in (settings.get("selected") or [])}
@@ -506,6 +606,7 @@ class WatcherSettingsClient:
             return None
         if not isinstance(settings.get("selected"), list):
             return None
+        review = normalize_review(settings.get("review"), self.source, settings.get("enabled") is True)
         if self.source == "x":
             raw_auto = settings.get("autoLike")
             auto: dict[str, Any] = dict(DEFAULT_X_SETTINGS["autoLike"])
@@ -522,6 +623,7 @@ class WatcherSettingsClient:
                 "enabled": settings.get("enabled") is True,
                 "mode": settings.get("mode"),
                 "selected": [str(key) for key in settings.get("selected")],
+                "review": review,
                 "autoReply": False,
                 "draftOnly": True,
                 "autoLike": auto,
@@ -542,6 +644,7 @@ class WatcherSettingsClient:
                 "enabled": settings.get("enabled") is True,
                 "mode": settings.get("mode"),
                 "selected": [str(key) for key in settings.get("selected")],
+                "review": review,
                 "autoReply": False,
                 "draftOnly": True,
                 "autoLike": auto,
@@ -550,6 +653,7 @@ class WatcherSettingsClient:
             "enabled": settings.get("enabled") is True,
             "mode": settings.get("mode"),
             "selected": [str(key) for key in settings.get("selected")],
+            "review": review,
             "autoReply": False,
             "draftOnly": True,
             "autoLike": normalize_auto_like(settings.get("autoLike")),
@@ -1507,6 +1611,108 @@ def _cursor_value(timestamp: str, event_id: str) -> str:
     return f"{timestamp}\t{event_id}"
 
 
+def deliver_pending(
+    store: StateStore,
+    source: str,
+    delivery: WebhookDelivery,
+    settings: Optional[dict[str, Any]],
+    *,
+    force: bool = False,
+    limit: int = 50,
+) -> int:
+    """Send (or drop) pending events according to the review policy.
+
+    Instant review sends immediately. Scheduled review leaves events pending
+    until `release_scheduled()` is due. A disabled review drops the queue rather
+    than letting it grow forever.
+    """
+    allow = None
+    if settings is not None:
+        review = settings.get("review")
+        if isinstance(review, dict):
+            if not force:
+                if review.get("enabled") is not True:
+                    for event_id, _source, _payload, _attempts in store.pending(source=source, limit=500):
+                        store.mark_dropped(event_id)
+                    return 0
+                if review.get("delivery") == "scheduled":
+                    return 0
+        allow = lambda payload: event_allowed(payload, settings)  # noqa: E731
+
+    review_policy = settings is not None and isinstance((settings or {}).get("review"), dict)
+    sent = 0
+    attempted = 0
+    offset = 0
+    while attempted < limit:
+        batch = store.pending(source=source, limit=limit, offset=offset)
+        if not batch:
+            break
+        progress = False
+        for event_id, _source, payload, attempts in batch:
+            if allow is not None and not allow(payload):
+                # A modern policy drops what it filtered. A legacy caller keeps
+                # the old "leave it pending for a later policy" behaviour.
+                if review_policy:
+                    store.mark_dropped(event_id)
+                else:
+                    offset += 1
+                progress = True
+                continue
+            if delivery.send(event_id, payload):
+                store.mark_sent(event_id)
+                sent += 1
+            else:
+                store.mark_retry(event_id, attempts + 1)
+            progress = True
+            attempted += 1
+            if attempted >= limit:
+                break
+        if not progress:
+            break
+    return sent
+
+
+def due_review_slot(times: Iterable[str], now: Optional[datetime] = None) -> Optional[str]:
+    """The release slot (date + HH:MM) we are inside, or None.
+
+    A slot stays due for 15 minutes so a restart or a slow pass does not skip it.
+    `meta` prevents releasing the same slot twice.
+    """
+    current = now or datetime.now(ZoneInfo("Europe/London"))
+    for value in times:
+        match = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", str(value))
+        if not match:
+            continue
+        scheduled = current.replace(hour=int(match.group(1)), minute=int(match.group(2)), second=0, microsecond=0)
+        delta = (current - scheduled).total_seconds()
+        if 0 <= delta <= 900:
+            return f"{current.date().isoformat()} {match.group(1)}:{match.group(2)}"
+    return None
+
+
+def release_scheduled(
+    store: StateStore,
+    source: str,
+    delivery: WebhookDelivery,
+    settings: Optional[dict[str, Any]],
+    now: Optional[datetime] = None,
+) -> int:
+    review = (settings or {}).get("review")
+    review = review if isinstance(review, dict) else {}
+    if review.get("enabled") is not True or review.get("delivery") != "scheduled":
+        return 0
+    slot = due_review_slot(review.get("times") or [], now)
+    if slot is None:
+        return 0
+    key = f"review:last_release:{source}"
+    if store.meta_get(key) == slot:
+        return 0
+    sent = deliver_pending(store, source, delivery, settings, force=True, limit=25)
+    store.meta_set(key, slot)
+    LOG.info("source=%s scheduled_release slot=%s sent=%d", source, slot, sent)
+    return sent
+
+
 def process_events(
     store: StateStore,
     source: str,
@@ -1529,29 +1735,8 @@ def process_events(
     if newest:
         store.set_cursor(source, _cursor_value(*newest))
     if not initialize_only:
-        offset = 0
-        attempted = 0
-        while attempted < 50:
-            batch = store.pending(source=source, limit=50, offset=offset)
-            if not batch:
-                break
-            for event_id, _source, payload, attempts in batch:
-                # Rejected entries remain pending. Scan past them so they do
-                # not starve eligible events later in the outbox.
-                if settings is not None and not event_allowed(payload, settings):
-                    offset += 1
-                    continue
-                if delivery.send(event_id, payload):
-                    store.mark_sent(event_id)
-                else:
-                    store.mark_retry(event_id, attempts + 1)
-                attempted += 1
-                if attempted == 50:
-                    break
-            if len(batch) < 50:
-                break
+        deliver_pending(store, source, delivery, settings)
     return count
-
 
 def run_whatsapp_once(
     store: StateStore,
@@ -2789,6 +2974,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                         return 0
                     time.sleep(tick)
                     continue
+                release_scheduled(store, args.source, delivery, settings_cache)
+
                 if time.time() - last_contact_sync > 300:
                     if args.source == "whatsapp":
                         catalog = build_contact_catalog(
