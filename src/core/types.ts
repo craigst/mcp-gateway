@@ -234,6 +234,10 @@ export interface ServerRecord {
   env: Record<string, string>;
   /** HTTP auth headers for remote transports (values only in DB/local, never exposed by discovery). */
   headers?: Record<string, string>;
+  /** Optional pinned leaf-certificate DER SHA-256 (canonical 64 lowercase hex) for remote HTTPS servers. */
+  tlsPinSha256?: string | null;
+  /** Optional absolute path to a PEM CA bundle for remote HTTPS servers. */
+  tlsCaFile?: string | null;
   manifest: ServerManifest | null;
   highPrivilegeTools: string[];
   delegationSupported: boolean;

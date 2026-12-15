@@ -201,6 +201,8 @@ export class DefaultSupervisor implements Supervisor {
       url: record.url,
       headers: { ...profileHeaders, ...(record.headers ?? {}) },
       requestTimeoutMs: this.options.config.defaultToolTimeoutMs,
+      tlsPinSha256: record.tlsPinSha256 ?? null,
+      tlsCaFile: record.tlsCaFile ?? null,
     });
     return client;
   }

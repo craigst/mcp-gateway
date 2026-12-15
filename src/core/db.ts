@@ -57,6 +57,8 @@ export function migrate(db: DatabaseSync): void {
       url TEXT,
       env TEXT NOT NULL DEFAULT '{}',
       headers TEXT NOT NULL DEFAULT '{}',
+      tls_pin_sha256 TEXT,
+      tls_ca_file TEXT,
       manifest TEXT,
       high_privilege_tools TEXT NOT NULL DEFAULT '[]',
       delegation_supported INTEGER NOT NULL DEFAULT 0,
@@ -250,6 +252,8 @@ export function migrate(db: DatabaseSync): void {
   ensureColumn(db, 'servers', 'instructions', 'TEXT');
   ensureColumn(db, 'servers', 'prompts_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'servers', 'resources_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'servers', 'tls_pin_sha256', 'TEXT');
+  ensureColumn(db, 'servers', 'tls_ca_file', 'TEXT');
   ensureColumn(db, 'api_keys', 'paused_at', 'TEXT');
   ensureColumn(db, 'escalations', 'ticket_type', "TEXT NOT NULL DEFAULT 'scope'");
   ensureColumn(db, 'escalations', 'tool_arguments', 'TEXT');

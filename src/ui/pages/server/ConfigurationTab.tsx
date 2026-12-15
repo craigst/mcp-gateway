@@ -209,6 +209,33 @@ export function ConfigurationTab({ serverId, server, config, onChanged }: Config
         )}
       </Card>
 
+      {server.transport !== 'stdio' && (
+        <Card
+          title="TLS trust"
+          subtitle="Per-connection verification for this remote HTTPS server · public values, no secrets"
+          padded
+        >
+          <dl className="grid gap-3 text-xs sm:grid-cols-2">
+            <div>
+              <dt className="font-semibold uppercase tracking-wide text-slate-500">Certificate SHA-256 pin</dt>
+              <dd className="mt-1 break-all font-mono text-slate-200">
+                {server.tlsPinSha256 ? server.tlsPinSha256 : 'Not pinned'}
+              </dd>
+            </div>
+            <div>
+              <dt className="font-semibold uppercase tracking-wide text-slate-500">CA file</dt>
+              <dd className="mt-1 break-all font-mono text-slate-200">
+                {server.tlsCaFile ? server.tlsCaFile : 'Not set (system trust store)'}
+              </dd>
+            </div>
+          </dl>
+          <p className="mt-3 text-[11px] text-slate-500">
+            A pin verifies the presented leaf certificate before any request headers are sent. A CA file enables
+            normal chain and hostname verification with that bundle. When both are set, both must pass.
+          </p>
+        </Card>
+      )}
+
       <Card
         title="Server headers"
         subtitle={`${config.headers.length} header${config.headers.length === 1 ? '' : 's'} for remote transports`}

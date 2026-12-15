@@ -32,6 +32,8 @@ interface ServerRow {
   url: string | null;
   env: string;
   headers: string;
+  tls_pin_sha256: string | null;
+  tls_ca_file: string | null;
   manifest: string | null;
   high_privilege_tools: string;
   delegation_supported: number;
@@ -73,6 +75,8 @@ function mapServerRow(row: ServerRow): ServerRecord {
     url: row.url ?? null,
     env: parseJson<Record<string, string>>(row.env, {}),
     headers: parseJson<Record<string, string>>(row.headers, {}),
+    ...(row.tls_pin_sha256 ? { tlsPinSha256: row.tls_pin_sha256 } : {}),
+    ...(row.tls_ca_file ? { tlsCaFile: row.tls_ca_file } : {}),
     manifest: parseJson<ServerManifest | null>(row.manifest, null),
     highPrivilegeTools: parseJson<string[]>(row.high_privilege_tools, []),
     delegationSupported: intToBool(row.delegation_supported),
@@ -119,11 +123,12 @@ export class SqliteCatalogRepository implements CatalogRepository {
       this.db
         .prepare(
           `INSERT INTO servers
-             (id, name, runtime, transport, status, command, args, url, env, headers, manifest,
+             (id, name, runtime, transport, status, command, args, url, env, headers,
+              tls_pin_sha256, tls_ca_file, manifest,
               high_privilege_tools, delegation_supported, source_url, work_dir, env_file,
               approval_required_tools, config_profile_ids, capabilities_json, instructions,
               prompts_json, resources_json, last_error, pid, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              name = excluded.name,
              runtime = excluded.runtime,
@@ -134,6 +139,8 @@ export class SqliteCatalogRepository implements CatalogRepository {
              url = excluded.url,
              env = excluded.env,
              headers = excluded.headers,
+             tls_pin_sha256 = excluded.tls_pin_sha256,
+             tls_ca_file = excluded.tls_ca_file,
              manifest = excluded.manifest,
              high_privilege_tools = excluded.high_privilege_tools,
              delegation_supported = excluded.delegation_supported,
@@ -162,6 +169,8 @@ export class SqliteCatalogRepository implements CatalogRepository {
           server.url ?? null,
           toJson(server.env ?? {}),
           toJson(server.headers ?? {}),
+          server.tlsPinSha256 ?? null,
+          server.tlsCaFile ?? null,
           server.manifest === null ? null : toJson(server.manifest),
           toJson(server.highPrivilegeTools ?? []),
           boolToInt(server.delegationSupported === true),

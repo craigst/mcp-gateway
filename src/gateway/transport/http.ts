@@ -1,5 +1,8 @@
-import { GatewayError, ErrorCodes } from '../../core/errors.js';
+import { request as nodeHttpRequest, type ClientRequest, type IncomingHttpHeaders } from 'node:http';
+import type { TLSSocket } from 'node:tls';
+import { GatewayError, ErrorCodes, invalidParams } from '../../core/errors.js';
 import { createLogger, type Logger } from '../../core/logger.js';
+import { connectTrustedTls, resolveTlsTrust, type ResolvedTlsTrust } from './tls-trust.js';
 import type {
   McpCallResult,
   McpClient,
@@ -17,6 +20,10 @@ export interface HttpClientOptions {
   logger?: Logger;
   requestTimeoutMs?: number;
   clientInfo?: { name: string; version: string };
+  /** Pin the presented leaf certificate DER SHA-256 (self-signed capable). */
+  tlsPinSha256?: string | null;
+  /** Explicit PEM CA bundle path for normal chain + hostname verification. */
+  tlsCaFile?: string | null;
 }
 
 const PROTOCOL_VERSION = '2025-06-18';
@@ -170,11 +177,7 @@ export class HttpMcpClient implements McpClient {
   async close(): Promise<void> {
     if (!this.sessionId) return;
     try {
-      await fetch(this.options.url, {
-        method: 'DELETE',
-        headers: this.headers(),
-        signal: AbortSignal.timeout(2_000),
-      });
+      await this.sendHttp('DELETE', undefined, 2_000);
     } catch {
       // Remote may not support session termination.
     }
@@ -193,16 +196,63 @@ export class HttpMcpClient implements McpClient {
 
   private async post(payload: unknown, timeoutMs?: number): Promise<Response> {
     try {
-      return await fetch(this.options.url, {
-        method: 'POST',
-        headers: this.headers(),
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(timeoutMs ?? this.options.requestTimeoutMs ?? 60_000),
-      });
+      return await this.sendHttp(
+        'POST',
+        JSON.stringify(payload),
+        timeoutMs ?? this.options.requestTimeoutMs ?? 60_000,
+      );
     } catch (error) {
       this.logger.warn('http transport failure', { serverId: this.serverId, error: String(error) });
+      if (error instanceof GatewayError) throw error;
       throw new GatewayError(ErrorCodes.UPSTREAM_ERROR, `Remote MCP server unreachable: ${String(error)}`);
     }
+  }
+
+  /**
+   * Dispatch one HTTP request. Plain http(s) servers keep using global fetch;
+   * servers with TLS trust use a dedicated verified TLS connection per request
+   * so no HTTP headers (including credentials) can leave before trust is proven.
+   */
+  private async sendHttp(method: 'POST' | 'DELETE', body: string | undefined, timeoutMs: number): Promise<Response> {
+    const trust = this.resolveConfiguredTls();
+    if (trust === null) {
+      return fetch(this.options.url, {
+        method,
+        headers: this.headers(),
+        ...(body === undefined ? {} : { body }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(this.options.url);
+    } catch {
+      throw invalidParams(`Invalid remote MCP server URL: '${this.options.url}'`);
+    }
+    const deadline = Date.now() + timeoutMs;
+    const socket = await connectTrustedTls(parsed, trust, timeoutMs);
+    const remaining = Math.max(1, deadline - Date.now());
+    try {
+      return await requestOverVerifiedSocket(parsed, trust, socket, method, this.headers(), body, remaining);
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
+  }
+
+  private resolveConfiguredTls(): ResolvedTlsTrust | null {
+    const pin = this.options.tlsPinSha256;
+    const ca = this.options.tlsCaFile;
+    const hasPin = pin !== undefined && pin !== null && (typeof pin !== 'string' || pin.trim() !== '');
+    const hasCa = ca !== undefined && ca !== null && (typeof ca !== 'string' || ca.trim() !== '');
+    if (!hasPin && !hasCa) return null;
+    let parsed: URL;
+    try {
+      parsed = new URL(this.options.url);
+    } catch {
+      throw invalidParams(`Invalid remote MCP server URL: '${this.options.url}'`);
+    }
+    return resolveTlsTrust({ tlsPinSha256: pin, tlsCaFile: ca }, parsed);
   }
 
   private async request<T>(method: string, params: unknown, timeoutMs?: number): Promise<T> {
@@ -359,6 +409,90 @@ export class HttpMcpClient implements McpClient {
       return null;
     }
   }
+}
+
+async function requestOverVerifiedSocket(
+  url: URL,
+  trust: ResolvedTlsTrust,
+  socket: TLSSocket,
+  method: string,
+  headers: Record<string, string>,
+  body: string | undefined,
+  timeoutMs: number,
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const payload = body === undefined ? undefined : Buffer.from(body, 'utf8');
+    const requestHeaders: Record<string, string> = { ...headers };
+    if (payload !== undefined) requestHeaders['content-length'] = String(payload.length);
+    if (!Object.keys(requestHeaders).some((key) => key.toLowerCase() === 'host')) {
+      requestHeaders.host = url.host;
+    }
+
+    let settled = false;
+    let request: ClientRequest | undefined;
+    const finish = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+    const timer = setTimeout(() => {
+      const error = new Error(`timed out after ${timeoutMs}ms`);
+      request?.destroy(error);
+      socket.destroy();
+      finish(error);
+    }, timeoutMs);
+
+    try {
+      request = nodeHttpRequest(
+        {
+          hostname: trust.host,
+          port: trust.port,
+          path: `${url.pathname}${url.search}`,
+          method,
+          headers: requestHeaders,
+          createConnection: () => socket,
+        },
+        (response) => {
+          const chunks: Buffer[] = [];
+          response.on('data', (chunk: Buffer) => chunks.push(chunk));
+          response.on('error', finish);
+          response.on('end', () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const status = response.statusCode ?? 0;
+            const nullBody = status === 204 || status === 205 || status === 304;
+            resolve(
+              new Response(nullBody ? null : Buffer.concat(chunks), {
+                status,
+                headers: toResponseHeaders(response.headers),
+              }),
+            );
+          });
+        },
+      );
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    request.on('error', finish);
+    if (payload !== undefined) request.write(payload);
+    request.end();
+  });
+}
+
+function toResponseHeaders(headers: IncomingHttpHeaders): Headers {
+  const result = new Headers();
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === undefined) continue;
+    if (Array.isArray(value)) {
+      for (const item of value) result.append(name, item);
+    } else {
+      result.set(name, String(value));
+    }
+  }
+  return result;
 }
 
 /**

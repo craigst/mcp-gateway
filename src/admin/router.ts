@@ -31,12 +31,14 @@ import type {
 } from '../core/types.js';
 import { KEY_TYPES } from '../core/types.js';
 import { readJsonBody } from '../gateway/server.js';
+import { parseTlsCaFile, parseTlsPinSha256 } from '../gateway/transport/tls-trust.js';
 import { MasterKeyControl } from './master-keys.js';
 import type { AdminSubRouter } from './types.js';
 
 const DEFAULT_ACTIVITY_LIMIT = 50;
 const RUNTIMES: RuntimeKind[] = ['node', 'python', 'binary', 'remote-agent'];
 const TRANSPORTS: TransportKind[] = ['stdio', 'http', 'sse', 'websocket'];
+const TLS_AUDIT_METHOD = 'admin.server.tls';
 
 export interface AdminDeps {
   config: GatewayConfig;
@@ -287,7 +289,7 @@ export class AdminApi {
   // -------------------------------------------------------------------------
 
   private async handleServers(req: IncomingMessage, res: ServerResponse, rest: string[]): Promise<void> {
-    this.requireKey(req, ['master']);
+    const principal = this.requireKey(req, ['master']);
     const method = req.method ?? 'GET';
     if (
       this.deps.inspectorApi &&
@@ -321,6 +323,8 @@ export class AdminApi {
       this.assertObject(body);
       const record = this.buildServerRecord(body);
       this.deps.catalog.repository.upsertServer(record);
+      const tlsFields = tlsFieldNames(record);
+      if (tlsFields.length > 0) this.recordServerTlsAudit(principal, record.id, 'create', tlsFields);
       this.sendJson(res, 201, { server: record });
       return;
     }
@@ -367,6 +371,34 @@ export class AdminApi {
       this.sendJson(res, 200, await this.testServer(rest[0]!));
       return;
     }
+    if (rest.length === 1 && method === 'PATCH') {
+      const existing = this.deps.catalog.repository.getServer(rest[0]!);
+      if (!existing) throw new GatewayError(ErrorCodes.TOOL_NOT_FOUND, 'Server not found', { httpStatus: 404 });
+      const body = await readJsonBody(req, this.deps.config.requestBodyLimitBytes);
+      this.assertObject(body);
+      if (!('tlsPinSha256' in body) && !('tlsCaFile' in body)) {
+        throw invalidParams('No supported server update fields supplied (tlsPinSha256, tlsCaFile)');
+      }
+      const tlsPinSha256 = 'tlsPinSha256' in body
+        ? parseTlsPinSha256(body.tlsPinSha256)
+        : existing.tlsPinSha256 ?? null;
+      const tlsCaFile = 'tlsCaFile' in body
+        ? parseTlsCaFile(body.tlsCaFile)
+        : existing.tlsCaFile ?? null;
+      assertTlsApplicable(existing.transport, existing.url, tlsPinSha256, tlsCaFile);
+      const updated: ServerRecord = {
+        ...existing,
+        tlsPinSha256,
+        tlsCaFile,
+        updatedAt: nowIso(),
+      };
+      this.deps.catalog.repository.upsertServer(updated);
+      const changedFields = ['tlsPinSha256', 'tlsCaFile'].filter((field) => field in body);
+      const action = tlsPinSha256 === null && tlsCaFile === null ? 'clear' : 'update';
+      this.recordServerTlsAudit(principal, existing.id, action, changedFields);
+      this.sendJson(res, 200, { server: updated });
+      return;
+    }
     if (rest.length === 2 && rest[1]! === 'policy' && (method === 'PATCH' || method === 'POST')) {
       const existing = this.deps.catalog.repository.getServer(rest[0]!);
       if (!existing) throw new GatewayError(ErrorCodes.TOOL_NOT_FOUND, 'Server not found', { httpStatus: 404 });
@@ -394,6 +426,26 @@ export class AdminApi {
       return;
     }
     throw new GatewayError(ErrorCodes.METHOD_NOT_FOUND, 'Unknown server endpoint', { httpStatus: 404 });
+  }
+
+  private recordServerTlsAudit(
+    principal: AuthenticatedKey,
+    serverId: string,
+    action: 'create' | 'update' | 'clear',
+    fields: string[],
+  ): void {
+    // Audit metadata only: public field names and action, never header values
+    // or other configuration content.
+    this.deps.audit.record({
+      requestId: null,
+      keyId: principal.id,
+      method: TLS_AUDIT_METHOD,
+      serverId,
+      toolId: null,
+      status: 'ok',
+      latencyMs: 0,
+      payload: { action, fields },
+    });
   }
 
   private async testServer(serverId: string): Promise<{
@@ -438,6 +490,9 @@ export class AdminApi {
     const url = body.url ? String(body.url) : null;
     if (transport === 'stdio' && !command) throw invalidParams('command is required for stdio transport');
     if (transport !== 'stdio' && !url) throw invalidParams('url is required for remote transports');
+    const tlsPinSha256 = parseTlsPinSha256(body.tlsPinSha256);
+    const tlsCaFile = parseTlsCaFile(body.tlsCaFile);
+    assertTlsApplicable(transport, url, tlsPinSha256, tlsCaFile);
 
     const now = nowIso();
     return {
@@ -453,6 +508,8 @@ export class AdminApi {
       headers: isRecord(body.headers)
         ? (Object.fromEntries(Object.entries(body.headers).map(([k, v]) => [k, String(v)])) as Record<string, string>)
         : {},
+      tlsPinSha256,
+      tlsCaFile,
       manifest: null,
       highPrivilegeTools: Array.isArray(body.highPrivilegeTools) ? body.highPrivilegeTools.map(String) : [],
       approvalRequiredTools: Array.isArray(body.approvalRequiredTools) ? body.approvalRequiredTools.map(String) : [],
@@ -630,6 +687,34 @@ export class AdminApi {
     const body = JSON.stringify(payload);
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
     res.end(body);
+  }
+}
+
+function tlsFieldNames(server: ServerRecord): string[] {
+  const fields: string[] = [];
+  if (server.tlsPinSha256 !== null && server.tlsPinSha256 !== undefined) fields.push('tlsPinSha256');
+  if (server.tlsCaFile !== null && server.tlsCaFile !== undefined) fields.push('tlsCaFile');
+  return fields;
+}
+
+function assertTlsApplicable(
+  transport: TransportKind,
+  url: string | null,
+  tlsPinSha256: string | null,
+  tlsCaFile: string | null,
+): void {
+  if (tlsPinSha256 === null && tlsCaFile === null) return;
+  if (transport === 'stdio') {
+    throw invalidParams('tlsPinSha256 and tlsCaFile are only supported for remote HTTP servers');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url ?? '');
+  } catch {
+    throw invalidParams('tlsPinSha256 and tlsCaFile require a valid https:// url');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw invalidParams('tlsPinSha256 and tlsCaFile require an https:// url');
   }
 }
 
