@@ -8,9 +8,11 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from remy_watchers import (
+    EMAIL_SEEN_DAYS,
     EMAIL_SEEN_KEY,
     StateStore,
     bare_email,
@@ -150,9 +152,10 @@ class EmailSeenTests(unittest.TestCase):
         self.dir.cleanup()
 
     def test_old_entries_are_pruned_and_the_newest_are_kept(self):
+        now = datetime.now(timezone.utc)
         raw = {
-            "old@example.com|x": "2020-01-01T00:00:00+00:00",
-            "new@example.com|y": "2026-11-12T09:00:00+00:00",
+            "old@example.com|x": (now - timedelta(days=EMAIL_SEEN_DAYS + 1)).isoformat(),
+            "new@example.com|y": now.isoformat(),
         }
         self.store.meta_set(EMAIL_SEEN_KEY, json.dumps(raw))
         kept = email_seen(self.store)
