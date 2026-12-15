@@ -152,11 +152,51 @@ GET    /mcp/v1/admin/servers               → { "servers": ServerRecord[] }
 POST   /mcp/v1/admin/servers/:id/start     → { "server": ServerRecord }
 POST   /mcp/v1/admin/servers/:id/stop      → { "server": ServerRecord }
 POST   /mcp/v1/admin/servers/:id/restart   → { "server": ServerRecord }
+PATCH  /mcp/v1/admin/servers/:id           { "tlsPinSha256"?: string | null, "tlsCaFile"?: string | null }
+                                            → { "server": ServerRecord }
 DELETE /mcp/v1/admin/servers/:id           → { "deleted": true }
 GET    /mcp/v1/admin/servers/:id/logs?limit=200 → { "lines": [{ "ts": "...", "stream": "stdout", "line": "..." }] }
 POST   /mcp/v1/admin/servers/import        { "url": "https://github.com/org/repo", "name"?: "...", "startAfterBuild"?: true }
                                             → { "server": ServerRecord }
 ```
+
+#### Per-server TLS trust for remote HTTPS servers
+
+Remote (`transport: "http"`, `"sse"`, `"websocket"`) servers with an `https://` URL
+accept two optional public trust fields (never secrets):
+
+```jsonc
+POST /mcp/v1/admin/servers
+{
+  "name": "canvas",
+  "runtime": "node",
+  "transport": "http",
+  "url": "https://canvas.lan/api/mcp",
+  "headers": { "Authorization": "Bearer <redacted>" },
+  // Pin only (self-signed leaf, no global trust change):
+  "tlsPinSha256": "35:D6:56:8A:BD:19:7C:56:3F:7E:F2:40:CD:3E:28:33:23:DA:14:37:34:26:90:F4:EC:D8:55:3B:DE:AF:E8:22"
+  // Or a mounted CA bundle, or both (both must pass):
+  // "tlsCaFile": "/etc/mcp-gateway/certs/canvas-lan-ca.pem"
+}
+// 201 → { "server": ServerRecord }  (tlsPinSha256 is normalized to 64 lowercase hex chars)
+```
+
+- `tlsPinSha256` must be exactly a 32-byte SHA-256 hex digest. Colon-separated byte pairs
+  and continuous 64-hex are both accepted and normalized to continuous lowercase hex.
+- `tlsCaFile` must be an absolute path to an existing, readable PEM certificate bundle;
+  the gateway uses it for normal chain and hostname verification instead of the system
+  trust store.
+- When both are set, both must pass. Pin-only verifies the presented leaf certificate DER
+  SHA-256 (constant-time) and hostname against the local certificate, allowing a
+  self-signed server without changing process-wide trust.
+- A mismatch, missing/invalid CA file or malformed pin fails closed: the connection is
+  rejected before any HTTP request, including `Authorization` headers, is sent. TLS
+  verification is never disabled globally and there is no unverified fallback.
+- These fields are rejected with `INVALID_PARAMS` for `stdio` servers and non-`https://`
+  URLs. `PATCH /mcp/v1/admin/servers/:id` updates them (`null` clears); values apply on
+  the next start or restart. The inspector Configuration tab shows them read-only.
+- Configuration-profile header values are literal: a header secret reference must hold
+  the complete header value (for example `Bearer <token>`), with no prefix templating.
 
 ### Vault (master key only)
 ```jsonc
