@@ -389,14 +389,24 @@ describe('admin API TLS trust fields', () => {
   let masterKey: string;
   const rootDir = join(process.cwd(), '.test-data', `tls-admin-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
 
-  async function admin(method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
+  const headerCanary = 'Bearer audit-canary-do-not-leak';
+
+  async function admin(method: string, path: string, body?: unknown): Promise<{ status: number; body: any; text: string }> {
     const response = await fetch(`${baseUrl}/mcp/v1/admin${path}`, {
       method,
       headers: { authorization: `Bearer ${masterKey}`, 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await response.text();
-    return { status: response.status, body: text ? JSON.parse(text) : null };
+    return { status: response.status, body: text ? JSON.parse(text) : null, text };
+  }
+
+  async function tlsAudit(serverId: string): Promise<Array<{ method: string; serverId: string | null; keyId: string | null; status: string; payload: any }>> {
+    const result = await admin('GET', `/audit?serverId=${serverId}&method=admin.server.tls`);
+    expect(result.status).toBe(200);
+    expect(result.text).not.toContain(headerCanary);
+    expect(result.text).not.toContain('audit-canary');
+    return result.body.entries;
   }
 
   it('persists, validates and exposes TLS fields', async () => {
@@ -420,7 +430,7 @@ describe('admin API TLS trust fields', () => {
       runtime: 'node',
       transport: 'http',
       url: 'https://canvas.lan/api/mcp',
-      headers: { Authorization: 'Bearer placeholder-not-a-secret' },
+      headers: { Authorization: headerCanary },
       tlsPinSha256: material.selfSigned.pinColon,
       tlsCaFile: material.caFile,
     });
@@ -431,6 +441,17 @@ describe('admin API TLS trust fields', () => {
       tlsCaFile: material.caFile,
     });
     const serverId = created.body.server.id as string;
+
+    // POST create with TLS config is audited with public field names only.
+    const createdAudit = await tlsAudit(serverId);
+    expect(createdAudit).toHaveLength(1);
+    expect(createdAudit[0]).toMatchObject({
+      method: 'admin.server.tls',
+      serverId,
+      status: 'ok',
+      payload: { action: 'create', fields: ['tlsPinSha256', 'tlsCaFile'] },
+    });
+    expect(createdAudit[0]?.keyId).toBeTruthy();
 
     const listed = await admin('GET', '/servers');
     expect(listed.body.servers.find((server: ServerRecord) => server.id === serverId)).toMatchObject({
@@ -443,11 +464,17 @@ describe('admin API TLS trust fields', () => {
     expect(inspector.body.server.tlsPinSha256).toBe(material.selfSigned.pinHex);
     expect(inspector.body.server.tlsCaFile).toBe(material.caFile);
 
-    // Safe update path: PATCH tls fields, clear with null.
+    // Safe update path: PATCH tls fields.
     const patched = await admin('PATCH', `/servers/${serverId}`, { tlsPinSha256: material.caServer.pinHex, tlsCaFile: null });
     expect(patched.status).toBe(200);
     expect(patched.body.server.tlsPinSha256).toBe(material.caServer.pinHex);
     expect(patched.body.server.tlsCaFile).toBeNull();
+
+    const updatedAudit = await tlsAudit(serverId);
+    expect(updatedAudit).toHaveLength(2);
+    expect(updatedAudit.some((entry) => entry.payload?.action === 'update')).toBe(true);
+    const updateEntry = updatedAudit.find((entry) => entry.payload?.action === 'update');
+    expect(updateEntry?.payload.fields).toEqual(['tlsPinSha256', 'tlsCaFile']);
 
     // Invalid pin.
     const badPin = await admin('POST', '/servers', {
@@ -493,11 +520,31 @@ describe('admin API TLS trust fields', () => {
     });
     expect(httpWithPin.status).toBe(400);
 
-    // Invalid PATCH fails closed and leaves the record unchanged.
+    // Invalid PATCH fails closed, leaves the record unchanged and records no audit row.
     const badPatch = await admin('PATCH', `/servers/${serverId}`, { tlsPinSha256: 'bad' });
     expect(badPatch.status).toBe(400);
     const after = await admin('GET', `/servers/${serverId}/inspector`);
     expect(after.body.server.tlsPinSha256).toBe(material.caServer.pinHex);
+    expect(await tlsAudit(serverId)).toHaveLength(2);
+
+    // PATCH clear is audited as a clear and does not leak the header canary.
+    const cleared = await admin('PATCH', `/servers/${serverId}`, { tlsPinSha256: null, tlsCaFile: null });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.server.tlsPinSha256).toBeNull();
+    expect(cleared.body.server.tlsCaFile).toBeNull();
+
+    const clearedAudit = await tlsAudit(serverId);
+    expect(clearedAudit).toHaveLength(3);
+    expect(clearedAudit.some((entry) => entry.payload?.action === 'clear')).toBe(true);
+    const clearEntry = clearedAudit.find((entry) => entry.payload?.action === 'clear');
+    expect(clearEntry).toMatchObject({
+      method: 'admin.server.tls',
+      serverId,
+      status: 'ok',
+      payload: { action: 'clear', fields: ['tlsPinSha256', 'tlsCaFile'] },
+    });
+    expect(JSON.stringify(clearedAudit)).not.toContain('audit-canary');
+    expect(JSON.stringify(clearedAudit)).not.toContain(headerCanary);
 
     await container.stop();
     rmSync(rootDir, { recursive: true, force: true });

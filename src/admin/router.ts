@@ -38,6 +38,7 @@ import type { AdminSubRouter } from './types.js';
 const DEFAULT_ACTIVITY_LIMIT = 50;
 const RUNTIMES: RuntimeKind[] = ['node', 'python', 'binary', 'remote-agent'];
 const TRANSPORTS: TransportKind[] = ['stdio', 'http', 'sse', 'websocket'];
+const TLS_AUDIT_METHOD = 'admin.server.tls';
 
 export interface AdminDeps {
   config: GatewayConfig;
@@ -288,7 +289,7 @@ export class AdminApi {
   // -------------------------------------------------------------------------
 
   private async handleServers(req: IncomingMessage, res: ServerResponse, rest: string[]): Promise<void> {
-    this.requireKey(req, ['master']);
+    const principal = this.requireKey(req, ['master']);
     const method = req.method ?? 'GET';
     if (
       this.deps.inspectorApi &&
@@ -322,6 +323,8 @@ export class AdminApi {
       this.assertObject(body);
       const record = this.buildServerRecord(body);
       this.deps.catalog.repository.upsertServer(record);
+      const tlsFields = tlsFieldNames(record);
+      if (tlsFields.length > 0) this.recordServerTlsAudit(principal, record.id, 'create', tlsFields);
       this.sendJson(res, 201, { server: record });
       return;
     }
@@ -390,6 +393,9 @@ export class AdminApi {
         updatedAt: nowIso(),
       };
       this.deps.catalog.repository.upsertServer(updated);
+      const changedFields = ['tlsPinSha256', 'tlsCaFile'].filter((field) => field in body);
+      const action = tlsPinSha256 === null && tlsCaFile === null ? 'clear' : 'update';
+      this.recordServerTlsAudit(principal, existing.id, action, changedFields);
       this.sendJson(res, 200, { server: updated });
       return;
     }
@@ -420,6 +426,26 @@ export class AdminApi {
       return;
     }
     throw new GatewayError(ErrorCodes.METHOD_NOT_FOUND, 'Unknown server endpoint', { httpStatus: 404 });
+  }
+
+  private recordServerTlsAudit(
+    principal: AuthenticatedKey,
+    serverId: string,
+    action: 'create' | 'update' | 'clear',
+    fields: string[],
+  ): void {
+    // Audit metadata only: public field names and action, never header values
+    // or other configuration content.
+    this.deps.audit.record({
+      requestId: null,
+      keyId: principal.id,
+      method: TLS_AUDIT_METHOD,
+      serverId,
+      toolId: null,
+      status: 'ok',
+      latencyMs: 0,
+      payload: { action, fields },
+    });
   }
 
   private async testServer(serverId: string): Promise<{
@@ -662,6 +688,13 @@ export class AdminApi {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
     res.end(body);
   }
+}
+
+function tlsFieldNames(server: ServerRecord): string[] {
+  const fields: string[] = [];
+  if (server.tlsPinSha256 !== null && server.tlsPinSha256 !== undefined) fields.push('tlsPinSha256');
+  if (server.tlsCaFile !== null && server.tlsCaFile !== undefined) fields.push('tlsCaFile');
+  return fields;
 }
 
 function assertTlsApplicable(
